@@ -15,8 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Для релизов берём тег (тот коммит, из которого сделан релиз).
-      # Для ручного запуска — ветку xss (где живёт menu_hotkeys/).
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -36,9 +34,6 @@ jobs:
           echo "Mod folder contents:"
           ls -la menu_hotkeys
 
-      # zip -r с папкой menu_hotkeys внутри: при распаковке в mods/
-      # получится mods/menu_hotkeys/menu_hotkeys.mod — как ждут Vortex
-      # и ручная установка.
       - name: Package (zip)
         run: |
           zip -r -9 menu_hotkeys.zip menu_hotkeys -x "*.git*" "*/.DS_Store"
@@ -79,12 +74,7 @@ jobs:
     steps:
       - name: Validate configuration
         run: |
-          echo "Game ID: ${{ vars.NEXUS_GAME_ID }}"
-          echo "Mod ID:  ${{ vars.NEXUS_MOD_ID }}"
-          if [ -z "${{ vars.NEXUS_MOD_ID }}" ]; then
-            echo "::error::Repository variable NEXUS_MOD_ID is not set"
-            exit 1
-          fi
+          echo "Mod ID: ${{ vars.NEXUS_MOD_ID }}"
           if [ -z "${{ secrets.NEXUSMODS_APIKEY }}" ]; then
             echo "::error::Repository secret NEXUSMODS_APIKEY is not set"
             exit 1
@@ -110,7 +100,7 @@ jobs:
           file_id: 7592261
           filename: artifacts/menu_hotkeys.zip
           version: ${{ steps.version.outputs.version }}
-          display_name: menu_hotkeys_${{ steps.version.outputs.version }}.zip
+          display_name: menu_hotkeys.zip
           category: main
-          mod_id: ${{ vars.NEXUS_MOD_ID }}
+          archive_existing_version: false
           update_mod_version: true
