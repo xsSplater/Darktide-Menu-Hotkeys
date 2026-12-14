@@ -1,0 +1,116 @@
+name: Build and Publish
+
+on:
+  release:
+    types: [ published, prereleased ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ─── Упаковка мода ──────────────────────────────────────────────
+  package:
+    name: Package menu_hotkeys
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Для релизов берём тег (тот коммит, из которого сделан релиз).
+      # Для ручного запуска — ветку xss (где живёт menu_hotkeys/).
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'xss' || github.ref }}
+
+      - name: Verify mod folder
+        run: |
+          if [ ! -d "menu_hotkeys" ]; then
+            echo "::error::menu_hotkeys folder not found at repo root"
+            ls -la
+            exit 1
+          fi
+          if [ ! -f "menu_hotkeys/menu_hotkeys.mod" ]; then
+            echo "::error::menu_hotkeys/menu_hotkeys.mod manifest not found"
+            exit 1
+          fi
+          echo "Mod folder contents:"
+          ls -la menu_hotkeys
+
+      # zip -r с папкой menu_hotkeys внутри: при распаковке в mods/
+      # получится mods/menu_hotkeys/menu_hotkeys.mod — как ждут Vortex
+      # и ручная установка.
+      - name: Package (zip)
+        run: |
+          zip -r -9 menu_hotkeys.zip menu_hotkeys -x "*.git*" "*/.DS_Store"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-hotkeys-zip
+          path: menu_hotkeys.zip
+          retention-days: 14
+
+  # ─── Прикрепление архива к GitHub Release ───────────────────────
+  release:
+    name: Attach to Release
+    needs: package
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: menu-hotkeys-zip
+          path: artifacts
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/menu_hotkeys.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ─── Загрузка на Nexus Mods (только на published) ───────────────
+  upload-nexus:
+    name: Upload to Nexus Mods
+    needs: package
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release' && github.event.action == 'published'
+    steps:
+      - name: Validate configuration
+        run: |
+          echo "Game ID: ${{ vars.NEXUS_GAME_ID }}"
+          echo "Mod ID:  ${{ vars.NEXUS_MOD_ID }}"
+          if [ -z "${{ vars.NEXUS_MOD_ID }}" ]; then
+            echo "::error::Repository variable NEXUS_MOD_ID is not set"
+            exit 1
+          fi
+          if [ -z "${{ secrets.NEXUSMODS_APIKEY }}" ]; then
+            echo "::error::Repository secret NEXUSMODS_APIKEY is not set"
+            exit 1
+          fi
+
+      - name: Extract version from tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: menu-hotkeys-zip
+          path: artifacts
+
+      - name: Upload to Nexus
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.10
+        with:
+          api_key: ${{ secrets.NEXUSMODS_APIKEY }}
+          file_id: 7592261
+          filename: artifacts/menu_hotkeys.zip
+          version: ${{ steps.version.outputs.version }}
+          display_name: menu_hotkeys_${{ steps.version.outputs.version }}.zip
+          category: main
+          mod_id: ${{ vars.NEXUS_MOD_ID }}
+          update_mod_version: true

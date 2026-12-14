@@ -142,11 +142,187 @@ local function is_game_ready_for_hotkeys()
 	return true
 end
 
+-- ################## Text input detection #############################
+
+-- Safe access to widget content: only returns true when the widget is
+-- actually being typed into. Never indexes a non-table value.
+local function widget_is_writing(widget)
+	if type(widget) ~= "table" then return false end
+	local content = widget.content
+	if type(content) ~= "table" then return false end
+	return content.is_writing == true
+end
+
+-- Walks standard UI containers only (no arbitrary field traversal).
+-- Covers vanilla views, DMF grids, view elements and popups.
+local function container_has_writing(t, visited)
+	if type(t) ~= "table" then return false end
+	if visited[t] then return false end
+	visited[t] = true
+
+	-- The container itself is a widget with active text input.
+	if widget_is_writing(t) then return true end
+
+	-- DMF stores the currently edited widget here.
+	local selected = t._selected_settings_widget
+	if type(selected) == "table" and widget_is_writing(selected) then
+		return true
+	end
+
+	-- Widgets (arrays and dicts).
+	local c = t._widgets
+	if type(c) == "table" then
+		for _, w in pairs(c) do
+			if widget_is_writing(w) then return true end
+		end
+	end
+	c = t._widgets_by_name
+	if type(c) == "table" then
+		for _, w in pairs(c) do
+			if widget_is_writing(w) then return true end
+		end
+	end
+
+	-- Grids.
+	c = t._grids
+	if type(c) == "table" then
+		for _, g in pairs(c) do
+			if container_has_writing(g, visited) then return true end
+		end
+	end
+	c = t._grids_by_name
+	if type(c) == "table" then
+		for _, g in pairs(c) do
+			if container_has_writing(g, visited) then return true end
+		end
+	end
+
+	-- View / constant elements (array and dict forms).
+	c = t._elements
+	if type(c) == "table" then
+		for _, e in pairs(c) do
+			if container_has_writing(e, visited) then return true end
+		end
+	end
+	c = t._elements_by_name
+	if type(c) == "table" then
+		for _, e in pairs(c) do
+			if container_has_writing(e, visited) then return true end
+		end
+	end
+
+	return false
+end
+
+-- Known view-specific fields that hold widgets/grids/elements directly.
+-- Only these are probed; we never traverse arbitrary fields on the view.
+local VIEW_EXTRA_FIELDS = {
+	"_profile_presets_element",  -- LoadoutNames
+	"_top_panel",                -- Archivum Messelina
+	"_categories_tab_bar",       -- Archivum Messelina
+	"_penance_grid",             -- penance / Archivum
+	"_input_legend_element",     -- various
+	"_settings_grid",            -- DMF options (best-effort)
+}
+
+local function view_has_writing(view)
+	if type(view) ~= "table" then return false end
+	local visited = {}
+
+	if container_has_writing(view, visited) then return true end
+
+	for i = 1, #VIEW_EXTRA_FIELDS do
+		local f = rawget(view, VIEW_EXTRA_FIELDS[i])
+		if type(f) == "table" and container_has_writing(f, visited) then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Fallback list in case active_views() is unavailable.
+local KNOWN_TEXT_INPUT_VIEWS = {
+	"dmf_options_view",
+	"group_finder_view",
+	"social_menu_view",
+}
+
+local function is_text_input_active()
+	local ui_manager = Managers.ui
+	if not ui_manager then return false end
+
+	-- Chat: covers vanilla chat and any mod hooking chat_using_input (name_it).
+	local ok_chat, chat = pcall(ui_manager.chat_using_input, ui_manager)
+	if ok_chat and chat then return true end
+
+	-- Preferred path: iterate active views.
+	local ok_av, active_views = pcall(ui_manager.active_views, ui_manager)
+	if ok_av and type(active_views) == "table" then
+		for _, entry in pairs(active_views) do
+			local view
+			if type(entry) == "string" then
+				local ok_vi, v = pcall(ui_manager.view_instance, ui_manager, entry)
+				if ok_vi then view = v end
+			elseif type(entry) == "table" then
+				view = entry
+			end
+			if view then
+				local ok_vw, result = pcall(view_has_writing, view)
+				if ok_vw and result then return true end
+			end
+		end
+	else
+		-- Fallback: check a known list of views with text input.
+		for i = 1, #KNOWN_TEXT_INPUT_VIEWS do
+			local ok_vi, view = pcall(ui_manager.view_instance, ui_manager, KNOWN_TEXT_INPUT_VIEWS[i])
+			if ok_vi and view then
+				local ok_vw, result = pcall(view_has_writing, view)
+				if ok_vw and result then return true end
+			end
+		end
+	end
+
+	-- Constant elements (popups, name_it's ConstantElementPopupHandler, etc.).
+	local ok_ce, ce = pcall(ui_manager.ui_constant_elements, ui_manager)
+	if ok_ce and ce then
+		local ok_c, result = pcall(container_has_writing, ce, {})
+		if ok_c and result then return true end
+	end
+
+	return false
+end
+
 -- ################## Core open/close logic #############################
+
+-- Views that expect a clean context (nothing on top of the hub or main
+-- menu). Opening them while another menu is already open gives visual
+-- overlap, conflicting hotkeys, and half-initialized widgets.
+local EXCLUSIVE_VIEWS = {
+	havoc_background_view		= true,
+	mission_board_view			= true,
+	contracts_background_view	= true,
+	expedition_view				= true,
+	crafting_view				= true,
+	penance_overview_view		= true,
+}
+
+local MAIN_MENU_BASE = "main_menu_view"
+
+local function has_clean_context(ui_manager, state)
+	local top = ui_manager:active_top_view()
+	if not top then
+		return true
+	end
+	if state == "main_menu" and top == MAIN_MENU_BASE then
+		return true
+	end
+	return false
+end
 
 local function can_activate_view(ui_manager, view)
 	if not ui_manager then return false end
-	if ui_manager:chat_using_input() then return false end
+	if is_text_input_active() then return false end
 	if ui_manager:has_active_view(view) then return false end
 
 	if Views and Views[view] and Views[view].validation_function then
@@ -170,7 +346,29 @@ local function open_or_close_view(view_name, context_override)
 		return
 	end
 
+	-- Do not react to hotkeys while the player is typing anywhere
+	-- (chat, DMF search bar, text input widgets). Placed before the
+	-- toggle branch so typing can't accidentally close an open menu.
+	if is_text_input_active() then
+		return
+	end
+
 	local state = get_current_state()
+
+	-- Toggle: if the view is active and closing is enabled, close it.
+	if mod:get("close_menu_with_hotkey") and ui_manager:view_active(view_name) then
+		ui_manager:close_view(view_name)
+		return
+	end
+
+	-- Exclusive views: refuse to stack on top of something else.
+	if EXCLUSIVE_VIEWS[view_name] and not has_clean_context(ui_manager, state) then
+		mod:debug(
+			"Not opening %s: %s is on top",
+			view_name,
+			tostring(ui_manager:active_top_view()))
+		return
+	end
 
 	-- Evaluate the SoloPlay checks only once per invocation.
 	local soloplay_active  = is_soloplay_active()
@@ -188,12 +386,6 @@ local function open_or_close_view(view_name, context_override)
 		return
 	end
 	if soloplay_active and not soloplay_enabled then
-		return
-	end
-
-	-- Toggle: if the view is active and closing is enabled, close it.
-	if mod:get("close_menu_with_hotkey") and ui_manager:view_active(view_name) then
-		ui_manager:close_view(view_name)
 		return
 	end
 
@@ -220,118 +412,132 @@ local function safe_promise(p)
 	return RESOLVED_PROMISE
 end
 
-local _loading_promise	  = nil
-local _pending_callbacks  = {}
+-- One loader per view that actually needs character data. Each fetches only
+-- what its view reads, so opening Havoc never waits for narrative, contracts
+-- or expedition, and training grounds never wait for havoc.
+local _loading  = {}   -- key -> promise (loader in flight)
+local _loaded   = {}   -- key -> true (loader succeeded for this character)
+local _pending  = {}   -- key -> { callbacks waiting on the loader }
+local _loaded_character = nil
 
-local function _load_character_data(profile)
-	if not profile or not profile.character_id then
-		return RESOLVED_PROMISE
-	end
-
-	local player = Managers.player and Managers.player:local_player(1)
-	if not player then
-		return RESOLVED_PROMISE
-	end
-
-	local account_id   = player:account_id()
-	local character_id = profile.character_id
-	local data_service = Managers.data_service
-	local promises	   = {}
-
-	-- Narrative
-	table_insert(promises, safe_promise(Managers.narrative:load_character_narrative(character_id)))
-
-	-- Mission Board: player journey data
-	local mission_board_service = data_service and data_service.mission_board
-	if mission_board_service then
-		table_insert(promises, safe_promise(
-			mission_board_service:fetch_player_journey_data(account_id, character_id, false)))
-		table_insert(promises, safe_promise(
-			mission_board_service:fetch_character_campaign_skip_data(account_id, character_id)))
-	else
-		table_insert(promises, RESOLVED_PROMISE)
-		table_insert(promises, RESOLVED_PROMISE)
-	end
-
-	-- Havoc data
-	local havoc_service = data_service and data_service.havoc
-	if havoc_service then
-		table_insert(promises, safe_promise(havoc_service:refresh_havoc_status()))
-		table_insert(promises, safe_promise(havoc_service:refresh_havoc_rank()))
-		table_insert(promises, safe_promise(havoc_service:refresh_ever_received_havoc_order()))
-		table_insert(promises, safe_promise(havoc_service:refresh_havoc_unlock_status()))
-		table_insert(promises, safe_promise(havoc_service:refresh_havoc_cadence_status()))
-	else
-		for _ = 1, 5 do
-			table_insert(promises, RESOLVED_PROMISE)
-		end
-	end
-
-	-- Contracts (guarded against a not-yet-ready service).
-	local contracts_service = data_service and data_service.contracts
-	if contracts_service then
-		table_insert(promises, safe_promise(contracts_service:get_contract(character_id, false)))
-	else
-		table_insert(promises, RESOLVED_PROMISE)
-	end
-
-	-- Expedition data (guarded against a not-yet-ready service).
-	local expedition_service = data_service and data_service.expedition
-	if expedition_service then
-		table_insert(promises, safe_promise(expedition_service:fetch_nodes()))
-	else
-		table_insert(promises, RESOLVED_PROMISE)
-	end
-
-	return Promise.all(unpack(promises))
+local function _reset_data_state(character_id)
+	_loading          = {}
+	_loaded           = {}
+	_pending          = {}
+	_loaded_character = character_id
 end
 
-local function _ensure_data_loaded(profile, callback)
+local function _run_callbacks(key, callbacks)
+	for i = 1, #callbacks do
+		local ok, err = pcall(callbacks[i])
+		if not ok then
+			mod:debug("%s callback error: %s", key, tostring(err))
+		end
+	end
+end
+
+local function _ensure_loaded(key, loader, profile, callback)
 	if not profile or not profile.character_id then
 		callback()
 		return
 	end
 
-	if _loading_promise then
-		table_insert(_pending_callbacks, callback)
+	-- Character changed: drop everything cached for the previous one.
+	if _loaded_character ~= profile.character_id then
+		_reset_data_state(profile.character_id)
+	end
+
+	-- Already loaded for this character: no promise needed.
+	if _loaded[key] then
+		callback()
 		return
 	end
 
-	_loading_promise = _load_character_data(profile)
+	-- Loader already running: queue the callback.
+	if _loading[key] then
+		local queue = _pending[key] or {}
+		_pending[key] = queue
+		table_insert(queue, callback)
+		return
+	end
+
+	_loading[key] = loader(profile)
 		:next(function ()
-			_loading_promise = nil
-			local callbacks		   = _pending_callbacks
-			_pending_callbacks	   = {}
-			-- Wrap each callback in pcall so a single failing callback does not block the rest of the batch.
-			for i = 1, #callbacks do
-				local cb	   = callbacks[i]
-				local ok, err  = pcall(cb)
-				if not ok then
-					mod:debug("Pending callback error: %s", tostring(err))
-				end
-			end
+			_loading[key] = nil
+			_loaded[key]  = true
+			local callbacks = _pending[key] or {}
+			_pending[key]   = nil
+			_run_callbacks(key, callbacks)
 			local ok, err = pcall(callback)
 			if not ok then
-				mod:debug("Callback error: %s", tostring(err))
+				mod:debug("%s callback error: %s", key, tostring(err))
 			end
 		end)
 		:catch(function (err)
-			_loading_promise = nil
-			local callbacks		   = _pending_callbacks
-			_pending_callbacks	   = {}
-			mod:debug("Failed to load character data: %s", tostring(err))
-			for i = 1, #callbacks do
-				local cb	  = callbacks[i]
-				local ok, e	 = pcall(cb)
-				if not ok then
-					mod:debug("Pending callback error after failure: %s", tostring(e))
-				end
-			end
+			-- Not marked loaded: the next press will retry.
+			_loading[key] = nil
+			local callbacks = _pending[key] or {}
+			_pending[key]   = nil
+			mod:debug("Failed to load %s: %s", key, tostring(err))
+			_run_callbacks(key, callbacks)
 			local ok, e = pcall(callback)
 			if not ok then
-				mod:debug("Callback error after failure: %s", tostring(e))
+				mod:debug("%s callback error: %s", key, tostring(e))
 			end
 		end)
+end
+
+-- Per-view loaders. Each returns only what its view reads.
+local function _load_havoc(profile)
+	local havoc_service = Managers.data_service and Managers.data_service.havoc
+	if not havoc_service then
+		return RESOLVED_PROMISE
+	end
+	local promises = {
+		safe_promise(havoc_service:refresh_havoc_status()),
+		safe_promise(havoc_service:refresh_havoc_rank()),
+		safe_promise(havoc_service:refresh_ever_received_havoc_order()),
+		safe_promise(havoc_service:refresh_havoc_unlock_status()),
+		safe_promise(havoc_service:refresh_havoc_cadence_status()),
+	}
+	return Promise.all(unpack(promises))
+end
+
+local function _load_training_grounds(profile)
+	local player = Managers.player and Managers.player:local_player(1)
+	if not player then
+		return RESOLVED_PROMISE
+	end
+	local account_id   = player:account_id()
+	local character_id = profile.character_id
+	local promises     = {}
+
+	table_insert(promises, safe_promise(
+		Managers.narrative:load_character_narrative(character_id)))
+
+	local mission_board_service = Managers.data_service and Managers.data_service.mission_board
+	if mission_board_service then
+		table_insert(promises, safe_promise(
+			mission_board_service:fetch_player_journey_data(account_id, character_id, false)))
+		table_insert(promises, safe_promise(
+			mission_board_service:fetch_character_campaign_skip_data(account_id, character_id)))
+	end
+
+	return Promise.all(unpack(promises))
+end
+
+-- Warm start: preload the views players are most likely to open first. Each
+-- goes through _ensure_loaded, so nothing blocks anything else.
+local function _preload_all(profile)
+	if not profile or not profile.character_id then
+		return
+	end
+	_ensure_loaded("havoc", _load_havoc, profile, function ()
+		mod:debug("Havoc data preloaded for character %s", profile.character_id)
+	end)
+	_ensure_loaded("training_grounds", _load_training_grounds, profile, function ()
+		mod:debug("Training grounds data preloaded for character %s", profile.character_id)
+	end)
 end
 
 -- ################## Hotkey functions #############################
@@ -409,7 +615,7 @@ local function open_training_grounds_with_button(button_name, direct_launch_from
 	end
 
 	if profile and profile.character_id then
-		_ensure_data_loaded(profile, open_callback)
+		_ensure_loaded("training_grounds", _load_training_grounds, profile, open_callback)
 	else
 		open_callback()
 	end
@@ -502,7 +708,7 @@ mod.activate_havoc_view = function (self)
 	end
 
 	if profile and profile.character_id then
-		_ensure_data_loaded(profile, open_callback)
+		_ensure_loaded("havoc", _load_havoc, profile, open_callback)
 	else
 		open_callback()
 	end
@@ -676,9 +882,20 @@ local function safe_setup_current_havoc_mission_data(self)
 end
 
 mod:hook(CLASS.HavocPlayView, "_setup_current_havoc_mission_data", function (func, self, ...)
+	-- Vanilla works when a player unit exists (the hub). Outside the hub
+	-- (main menu, hub before spawn) it crashes on stat_id lookup; there our
+	-- patched version supplies a fallback stat_id and nil-guards the week
+	-- data. Use each in the context it was written for.
+	local player      = self:_player()
+	local player_unit = player and player.player_unit
+
+	if player_unit then
+		return func(self, ...)
+	end
+
 	local ok, err = pcall(safe_setup_current_havoc_mission_data, self)
 	if not ok then
-		mod:debug("safe_setup_current_havoc_mission_data failed: %s", tostring(err))
+		mod:error("safe_setup_current_havoc_mission_data failed: %s", tostring(err))
 	end
 end)
 
@@ -704,13 +921,7 @@ mod.on_all_mods_loaded = function ()
 			if not profile or not profile.character_id then
 				return
 			end
-			_load_character_data(profile)
-				:next(function ()
-					mod:debug("Character data preloaded for character %s", profile.character_id)
-				end)
-				:catch(function (err)
-					mod:debug("Failed to preload character data: %s", tostring(err))
-				end)
+			_preload_all(profile)
 		end
 	)
 end
@@ -720,11 +931,9 @@ mod.on_unload = function ()
 		Managers.event:unregister(_profile_changed_event_handle)
 		_profile_changed_event_handle = nil
 	end
-	_loading_promise   = nil
-	_pending_callbacks = {}
+	_reset_data_state(nil)
 end
 
 mod.on_settings_reset = function ()
-	_loading_promise   = nil
-	_pending_callbacks = {}
+	_reset_data_state(nil)
 end
