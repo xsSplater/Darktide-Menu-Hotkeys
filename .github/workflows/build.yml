@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  # ─── Проверка и выгрузка папки мода как артефакта ────────────────
+  # ─── Упаковка мода ──────────────────────────────────────────────
   package:
     name: Package menu_hotkeys
     runs-on: ubuntu-latest
@@ -34,11 +34,15 @@ jobs:
           echo "Mod folder contents:"
           ls -la menu_hotkeys
 
-      - name: Upload mod folder as artifact
+      - name: Package (zip)
+        run: |
+          zip -r -9 menu_hotkeys.zip menu_hotkeys -x "*.git*" "*/.DS_Store"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: menu-hotkeys
-          path: menu_hotkeys/
+          path: menu_hotkeys.zip
           retention-days: 14
 
   # ─── Прикрепление архива к GitHub Release ───────────────────────
@@ -54,15 +58,10 @@ jobs:
           name: menu-hotkeys
           path: artifacts
 
-      - name: Package zip
-        run: |
-          cd artifacts
-          zip -r -9 ../menu-hotkeys.zip menu_hotkeys
-
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: menu-hotkeys.zip
+          files: artifacts/menu_hotkeys.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -94,21 +93,14 @@ jobs:
           name: menu-hotkeys
           path: artifacts
 
-      - name: Package zip
-        run: |
-          cd artifacts
-          zip -r -9 ../menu-hotkeys.zip menu_hotkeys
-
       - name: Upload to Nexus
         uses: Nexus-Mods/upload-action@v1.0.0-beta.10
         with:
           api_key: ${{ secrets.NEXUSMODS_APIKEY }}
           file_id: 7592261
-          mod_id: ${{ vars.NEXUS_MOD_ID }}
-          filename: menu-hotkeys.zip
+          filename: artifacts/menu_hotkeys.zip
           version: ${{ steps.version.outputs.version }}
-          display_name: menu-hotkeys.zip
-          changelog: ${{ github.event.release.body }}
+          display_name: menu_hotkeys.zip
           category: main
           archive_existing_version: false
           update_mod_version: true
