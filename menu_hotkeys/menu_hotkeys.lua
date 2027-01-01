@@ -2,8 +2,6 @@
 local mod = get_mod("menu_hotkeys")
 
 local Views = require("scripts/ui/views/views")
-local MatchmakingConstants = require("scripts/settings/network/matchmaking_constants")
-local SINGLEPLAY_TYPES = MatchmakingConstants.SINGLEPLAY_TYPES
 local Missions = require("scripts/settings/mission/mission_templates")
 local Promise = require("scripts/foundation/utilities/promise")
 local UIWidget = require("scripts/managers/ui/ui_widget")
@@ -13,13 +11,14 @@ local Zones = require("scripts/settings/zones/zones")
 local CircumstanceTemplates = require("scripts/settings/circumstance/circumstance_templates")
 local ColorUtilities = require("scripts/utilities/ui/colors")
 local UISoundEvents = require("scripts/settings/ui/ui_sound_events")
+local DangerSettings = require("scripts/settings/difficulty/danger_settings")
 
 -- ============================================================================
 -- Cached globals and hoisted constants
 -- ============================================================================
 
-local table_insert = table.insert
-local pcall		   = pcall
+local table_insert			= table.insert
+local pcall					= pcall
 
 local COOP_MISSIONS = {
 	coop_complete_objective = true,
@@ -27,18 +26,16 @@ local COOP_MISSIONS = {
 	expedition				= true,
 }
 
-local DEFAULT_CHALLENGE_LEVEL = 5
-
 local RESOLVED_PROMISE = Promise.resolved()
 
 -- Lazy cache for the SoloPlay mod reference (avoids repeated get_mod()).
-local _soloplay_mod		  = nil
-local _soloplay_resolved  = false
+local _soloplay_mod			= nil
+local _soloplay_resolved	= false
 
 local function get_soloplay_mod()
 	if not _soloplay_resolved then
-		_soloplay_mod	   = get_mod("SoloPlay")
-		_soloplay_resolved = true
+		_soloplay_mod		= get_mod("SoloPlay")
+		_soloplay_resolved	= true
 	end
 	return _soloplay_mod
 end
@@ -77,12 +74,6 @@ local function is_soloplay_active()
 	return false
 end
 
-local function _get_challenge_level()
-	local save_data = Managers.save and Managers.save:account_data()
-	local mission_board_data = save_data and save_data.mission_board
-	return (mission_board_data and mission_board_data.quickplay_difficulty) or DEFAULT_CHALLENGE_LEVEL
-end
-
 -- Fix for the Havoc Party Finder button: opens the Group Finder without closing the Havoc view.
 local function _open_group_finder_from_havoc()
 	local ui_manager = Managers.ui
@@ -92,9 +83,9 @@ local function _open_group_finder_from_havoc()
 
 	if ui_manager:view_active("havoc_background_view") then
 		local context = {
-			can_exit		   = true,
-			parent_view		   = "havoc_background_view",
-			allow_close_parent = false,
+			can_exit			= true,
+			parent_view			= "havoc_background_view",
+			allow_close_parent	= false,
 		}
 		local delay_ms = mod:get("group_finder_open_delay") or 500
 		Promise.delay(delay_ms / 1000):next(function ()
@@ -118,8 +109,8 @@ mod:hook(CLASS.HavocPlayView, "_cb_on_party_finder_pressed", function (func, sel
 	_open_group_finder_from_havoc()
 end)
 
--- Flag for "launch Meat Grinder directly from the main menu".
-local _meatgrinder_from_main_menu = false
+-- Launch state for "Meat Grinder directly from the main menu".
+local _meatgrinder_launch = nil
 
 local function is_game_ready_for_hotkeys()
 	local ui_manager = Managers.ui
@@ -564,7 +555,7 @@ for view_name, func_name in pairs(view_function_map) do
 end
 
 -- Shared logic for training grounds (Mortis Trials / Meat Grinder).
-local function open_training_grounds_with_button(button_name, direct_launch_from_main_menu)
+local function open_training_grounds_with_button(button_name)
 	local ui_manager = Managers.ui
 	if not ui_manager then
 		return
@@ -583,13 +574,8 @@ local function open_training_grounds_with_button(button_name, direct_launch_from
 		return
 	end
 
-	-- Direct launch from the main menu (only for Meat Grinder).
-	if direct_launch_from_main_menu and get_current_state() == "main_menu" then
-		_meatgrinder_from_main_menu = true
-		return
-	end
-
 	local player  = Managers.player and Managers.player:local_player(1)
+
 	local profile = player and player:profile()
 
 	local open_callback = function ()
@@ -622,11 +608,11 @@ local function open_training_grounds_with_button(button_name, direct_launch_from
 end
 
 mod.activate_training_grounds_view = function (self)
-	open_training_grounds_with_button("option_button_1", false)
+	open_training_grounds_with_button("option_button_1")
 end
 
 mod.activate_meatgrinder_view = function (self)
-	open_training_grounds_with_button("option_button_4", true)
+	open_training_grounds_with_button("option_button_4")
 end
 
 -- Sire Melk's Requisitorium / Contracts
@@ -749,28 +735,102 @@ end
 
 -- Launch Meat Grinder directly from the main menu.
 mod:hook(CLASS.StateMainMenu, "update", function (func, self, main_dt, main_t)
-	if _meatgrinder_from_main_menu then
-		_meatgrinder_from_main_menu = false
-		local challenge_level = _get_challenge_level()
-		local mechanism_context = {
-			mission_name	= "tg_shooting_range",
-			singleplay_type = SINGLEPLAY_TYPES.training_grounds,
-			challenge_level = challenge_level,
-		}
-		mod:debug("Going to Meat Grinder from main menu with difficulty level [%s]", challenge_level)
+	local launch = _meatgrinder_launch
 
-		local mechanism_manager = Managers.mechanism
-		if not mechanism_manager then return end
-		local mission_settings = Missions[mechanism_context.mission_name]
-		if not mission_settings then return end
+	if launch and self._continue then
+		local profiles_syncing, character_syncing = self:_waiting_for_synchronizations()
 
-		local mechanism_name = mission_settings.mechanism_name
-		Managers.multiplayer_session:boot_singleplayer_session()
-		mechanism_manager:change_mechanism(mechanism_name, mechanism_context)
-		local next_state, state_context = mechanism_manager:wanted_transition()
-		return next_state, state_context
+		if not profiles_syncing and not character_syncing then
+			_meatgrinder_launch = nil
+			self._continue = false
+			self._onboarding_mission_name = nil
+
+			local mechanism_manager = Managers.mechanism
+			local session_manager = Managers.multiplayer_session
+			local mission_settings = mechanism_manager and Missions[launch.mission_name]
+
+			if mechanism_manager and session_manager and mission_settings then
+				if session_manager:has_session() or session_manager:is_booting_session() then
+					session_manager:reset("menu_hotkeys: Meat Grinder from main menu")
+				end
+
+				session_manager:boot_singleplayer_session()
+
+				mechanism_manager:change_mechanism(mission_settings.mechanism_name, launch)
+
+				mod:debug("Going to Meat Grinder from main menu with challenge [%s]",
+						  tostring(launch.challenge_level))
+
+				local next_state, state_context = mechanism_manager:wanted_transition()
+				if next_state then
+					return next_state, state_context
+				end
+			end
+		end
 	end
+
 	return func(self, main_dt, main_t)
+end)
+
+-- Route the training grounds options view's Play button through our own
+-- main-menu launch path. Vanilla's _start_training_grounds calls
+-- Level.trigger_event on Managers.state.mission:mission_level(), which
+-- doesn't exist in the main menu, so without this the Play press would fail
+-- before booting anything. In the hub the vanilla flow is kept as-is.
+local _hooked_grounds_screens = {}
+
+mod:hook_require("scripts/ui/views/training_grounds_options_view/training_grounds_options_view", function (screen_class)
+	if _hooked_grounds_screens[screen_class] then
+		return
+	end
+	_hooked_grounds_screens[screen_class] = true
+
+	mod:hook(CLASS.TrainingGroundsOptionsView, "_start_training_grounds", function (func, self, mechanism_context, danger_level)
+		if get_current_state() ~= "main_menu" then
+			return func(self, mechanism_context, danger_level)
+		end
+
+		-- Only the Meat Grinder (shooting range) is routed through the main-menu
+		-- path. Basic / advanced training (Mortis Trials) don't carry a mission_name
+		-- in their context, so leave them to vanilla.
+		if not mechanism_context or mechanism_context.mission_name ~= "tg_shooting_range" then
+			return func(self, mechanism_context, danger_level)
+		end
+
+		-- The difficulty stepper is what the player picked in the options view.
+		local stepper = self:_element("difficulty_selector")
+		local danger_index = stepper and stepper:get_current_selected_difficulty() or 1
+		local level = DangerSettings.danger_levels[danger_index] or DangerSettings.danger_levels[1]
+
+		local context = table.clone(mechanism_context)
+		context.challenge_level = level.challenge
+
+		-- Close the training grounds views, then hand the launch to the main
+		-- menu's own continue flow (event_state_main_menu_continue ->
+		-- StateMainMenu.update waits for _continue + profile syncs -> boot).
+		local ui_manager = Managers.ui
+		if ui_manager then
+			if ui_manager:view_active("training_grounds_options_view") then
+				ui_manager:close_view("training_grounds_options_view")
+			end
+			if ui_manager:view_active("training_grounds_view") then
+				ui_manager:close_view("training_grounds_view")
+			end
+		end
+
+		_meatgrinder_launch = context
+		Managers.event:trigger("event_state_main_menu_continue")
+	end)
+end)
+
+-- Menu entry: forget any stale Meat Grinder launch.
+mod:hook_safe(CLASS.StateMainMenu, "on_enter", function (self, parent, params, creation_context)
+	_meatgrinder_launch = nil
+end)
+
+-- Normal Play press must never pick up a stale Meat Grinder launch.
+mod:hook_safe(CLASS.MainMenuView, "_on_play_pressed", function (self)
+	_meatgrinder_launch = nil
 end)
 
 -- Force the "hub" presence when in the main menu or the shooting range.
@@ -931,6 +991,7 @@ mod.on_unload = function ()
 		Managers.event:unregister(_profile_changed_event_handle)
 		_profile_changed_event_handle = nil
 	end
+	_meatgrinder_launch = nil
 	_reset_data_state(nil)
 end
 
